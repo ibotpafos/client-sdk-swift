@@ -311,7 +311,7 @@ final class Transport: NSObject, Loggable {
         }
 
         // Actually negotiate
-        func _negotiateSequence() async throws {
+        func _negotiateSequence(restoring senderSettings: [SenderSettings] = []) async throws {
             _latestOfferId += 1
             var offer = try await createOffer(for: constraints)
             // The direction rewrite is required to receive media in single PC mode; the
@@ -332,16 +332,40 @@ final class Transport: NSObject, Loggable {
             if !_hasAppliedVideoStartBitrate, Self.carriesVideoStartBitrate(offer.sdp) {
                 _hasAppliedVideoStartBitrate = true
             }
+            senderSettings.forEach { $0.apply() }
             try await _onOffer(offer, _latestOfferId)
         }
 
-        if signalingState == .haveLocalOffer, iceRestart, let sd = remoteDescription {
+        if signalingState == .haveLocalOffer, iceRestart, remoteDescription != nil {
             _reNegotiate = false // Clear flag to prevent double offer
-            try await set(remoteDescription: sd)
-            return try await _negotiateSequence()
+            // The previous answer cannot settle a pending offer that added a media section.
+            let senderSettings = try await rollbackPendingOffer()
+            return try await _negotiateSequence(restoring: senderSettings)
         }
 
         try await _negotiateSequence()
+    }
+
+    private struct SenderSettings {
+        let sender: RTCSender
+        let degradationPreference: NSNumber
+
+        @RTC
+        func apply() {
+            let parameters = sender.raw.parameters
+            parameters.degradationPreference = degradationPreference
+            sender.raw.parameters = parameters
+        }
+    }
+
+    // The restart offer recreates any new send channel discarded by the rollback.
+    private func rollbackPendingOffer() async throws -> [SenderSettings] {
+        let settings = _pc.senders.compactMap { sender -> SenderSettings? in
+            guard let preference = sender.parameters.degradationPreference else { return nil }
+            return SenderSettings(sender: RTCSender(sender), degradationPreference: preference)
+        }
+        try await set(localDescription: LKRTCSessionDescription(type: .rollback, sdp: ""))
+        return settings
     }
 
     func close() async {
